@@ -1,119 +1,135 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from bson import ObjectId
+from datetime import datetime
 import pymongo
-import pyttsx3
-import threading
 import base64
 import numpy as np
-import cv2
+from PIL import Image
+import io
 import face_recognition
 
-app = FastAPI(title="DeskBuddy API")
+app = FastAPI()
 
+# ⚠️ Remember to restrict this in production!
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  
+    allow_origins=["*"], 
     allow_credentials=True,
-    allow_methods=["*"],  
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# --- Database & Face Setup ---
-known_encodings = []
-known_users = []
+# Connect to MongoDB
+client = pymongo.MongoClient("mongodb://localhost:27017/")
+db = client["healio"]
+users_collection = db["users"]
 
-try:
-    client = pymongo.MongoClient("mongodb://localhost:27017/")
-    db = client["DeskBuddy"]
-    users_collection = db["Users"]
-    print("✅ Connected to MongoDB")
-    
-    # Load users into memory on startup
-    for u in users_collection.find():
-        if "face_encoding" in u:
-            known_encodings.append(np.array(u["face_encoding"]))
-            # Remove MongoDB's un-serializable ObjectId before storing
-            u["_id"] = str(u["_id"]) 
-            known_users.append(u)
-    print(f"👤 Loaded {len(known_users)} users for recognition.")
-except Exception as e:
-    print(f"❌ DB Error: {e}")
+# 🔥 Smart Schedule Auto-Updater
+def update_schedule_status(schedule):
+    now = datetime.now().strftime("%I:%M %p")
 
-# --- Audio Engine Setup ---
-engine = pyttsx3.init()
-engine.setProperty('rate', 150)
-is_speaking = False
+    for item in schedule:
+        if item["time"] < now:
+            item["status"] = "done"
+        elif item["time"] == now:
+            item["status"] = "now"
+        else:
+            item["status"] = "pending"
 
-class SpeechRequest(BaseModel):
-    text: str
+    return schedule
 
-class ImageRequest(BaseModel):
+# ✅ Backend endpoint for live updates
+@app.get("/api/user/{user_id}")
+def get_user(user_id: str):
+    try:
+        user = users_collection.find_one({"_id": ObjectId(user_id)})
+        if user:
+            user["_id"] = str(user["_id"]) # Convert for JSON
+            # Auto-update the schedule status
+            user["schedule"] = update_schedule_status(user.get("schedule", []))
+            return user
+        return {"error": "User not found"}
+    except Exception as e:
+        return {"error": f"Invalid ID format: {e}"}
+
+# Login Request Model
+class LoginRequest(BaseModel):
     image: str
 
-# --- API Endpoints ---
-@app.get("/")
-def health_check():
-    return {"status": "DeskBuddy Backend is running!"}
+from bson import ObjectId
+from datetime import datetime
 
-@app.post("/api/speak")
-def speak(req: SpeechRequest):
-    global is_speaking
-    def run_tts():
-        global is_speaking
-        is_speaking = True
-        engine.say(req.text)
-        engine.runAndWait()
-        is_speaking = False
+# 1. The helper function to check times
+def update_schedule_status(schedule):
+    now = datetime.now().strftime("%I:%M %p")
+    for item in schedule:
+        if item["time"] < now:
+            item["status"] = "done"
+        elif item["time"] == now:
+            item["status"] = "now"
+        else:
+            item["status"] = "pending"
+    return schedule
 
-    if not is_speaking:
-        threading.Thread(target=run_tts, daemon=True).start()
-        return {"status": "success", "message": "Speaking"}
-    return {"status": "busy"}
-
-@app.post("/api/login")
-def login(req: ImageRequest):
-    print("📸 Received image from React!")
-    if len(known_encodings) == 0:
-        print("❌ No users in database.")
-        return {"status": "error", "message": "No users in database."}
-
+# 2. The missing route that React is desperately looking for
+@app.get("/api/user/{user_id}")
+def get_user(user_id: str):
     try:
-        # 1. Decode the image
-        encoded_data = req.image.split(',')[1]
-        nparr = np.frombuffer(base64.b64decode(encoded_data), np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        
-        # 2. Convert for face_recognition
-        rgb_small_frame = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-
-        # 3. Find faces
-        face_locations = face_recognition.face_locations(rgb_small_frame)
-        print(f"👀 Found {len(face_locations)} face(s) in the picture.")
-
-        if len(face_locations) == 0:
-            return {"status": "scanning", "message": "No face detected"}
-
-        face_encodings = face_recognition.face_encodings(rgb_small_frame, face_locations)
-
-        # 4. Compare faces (I loosened the tolerance to 0.6 just in case)
-        for face_encoding in face_encodings:
-            matches = face_recognition.compare_faces(known_encodings, face_encoding, tolerance=0.6)
-            face_distances = face_recognition.face_distance(known_encodings, face_encoding)
-            
-            print(f"📊 Math scores: {face_distances} (Needs to be under 0.6 to pass)")
-
-            if True in matches:
-                match_index = matches.index(True)
-                user_data = known_users[match_index]
-                print(f"✅ Match found: {user_data.get('name')}")
-                
-                speak(SpeechRequest(text=f"Welcome back, {user_data.get('name', 'User')}"))
-                return {"status": "success", "user": user_data}
-
-        print("❌ Face found, but does not match database.")
-        return {"status": "scanning", "message": "No match yet"}
-        
+        user = users_collection.find_one({"_id": ObjectId(user_id)})
+        if user:
+            user["_id"] = str(user["_id"]) # Convert for JSON
+            # Auto-update the schedule status
+            user["schedule"] = update_schedule_status(user.get("schedule", []))
+            return user
+        return {"error": "User not found"}
     except Exception as e:
-        print(f"🚨 ERRROR: {e}")
-        return {"status": "scanning"}
+        return {"error": f"Invalid ID format: {e}"}
+    
+
+# ✅ Face ID Login Endpoint
+@app.post("/api/login")
+def login(request: LoginRequest):
+    try:
+        # 1. Clean the base64 string from React
+        encoded_data = request.image.split(',')[1] if ',' in request.image else request.image
+        
+        # 2. Convert base64 string back into a readable image format
+        image_bytes = base64.b64decode(encoded_data)
+        img = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+        img_np = np.array(img)
+
+        # 3. Find the face in the webcam picture
+        unknown_encodings = face_recognition.face_encodings(img_np)
+
+        if len(unknown_encodings) == 0:
+            return {"status": "error", "message": "No face detected in frame. Need better lighting?"}
+
+        unknown_encoding = unknown_encodings[0]
+
+        # 4. Fetch ALL users from the MongoDB database
+        all_users = users_collection.find({})
+
+        # 5. Loop through the database and check every face
+        for user in all_users:
+            if "face_encoding" in user:
+                known_encoding = np.array(user["face_encoding"])
+                
+                # Check if the webcam face matches THIS specific user's face
+                matches = face_recognition.compare_faces([known_encoding], unknown_encoding, tolerance=0.55)
+
+                if matches[0]:
+                    # SUCCESS! We found who it is. Format data and send to React.
+                    print(f"✅ Match found: {user['name']}")
+                    user["_id"] = str(user["_id"])
+                    user["schedule"] = update_schedule_status(user.get("schedule", []))
+                    return {"status": "success", "user": user}
+        
+        # If the loop finishes and nobody matched:
+        print("❌ Face did not match anyone in the database.")
+        return {"status": "error", "message": "User not recognized."}
+
+    except Exception as e:
+        print(f"Login Crash: {e}")
+        return {"status": "error", "message": "Backend failed to process image."}
